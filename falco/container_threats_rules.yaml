@@ -1,0 +1,138 @@
+# SIEM / runtime detections for container (Docker / Kubernetes) threats.
+#
+# Validated against Falco 0.44.1 (engine 0.62.0) with `falco -V`.
+#
+# This file is self-contained: it defines the small macros it needs
+# (container / spawned_process / open_write / open_read) with the same
+# definitions Falco ships by default, so it validates and loads on its own.
+# If you load it alongside the stock falco_rules.yaml, you can delete the
+# macro block below to reuse Falco's versions.
+#
+# Required engine version. Falco expects an x.y.z semver here.
+- required_engine_version: 0.31.0
+
+# --- shared macros (mirror Falco defaults) ---------------------------------
+- macro: container
+  condition: (container.id != host)
+
+- macro: spawned_process
+  condition: (evt.type in (execve, execveat))
+
+- macro: open_write
+  condition: (evt.type in (open,openat,openat2) and evt.is_open_write=true and fd.typechar='f' and fd.num>=0)
+
+- macro: open_read
+  condition: (evt.type in (open,openat,openat2) and evt.is_open_read=true and fd.typechar='f' and fd.num>=0)
+
+- list: shell_binaries
+  items: [bash, sh, zsh, dash, ksh, ash, csh, tcsh]
+
+- list: crypto_miner_binaries
+  items: [xmrig, minerd, cpuminer, cgminer, ccminer, ethminer, nbminer, t-rex, phoenixminer, xmr-stak]
+
+- list: privesc_binaries
+  items: [sudo, su, doas, pkexec]
+
+# ---------------------------------------------------------------------------
+# 1. Shell spawned inside a container
+# ---------------------------------------------------------------------------
+- rule: Shell Spawned In Container
+  desc: >
+    A shell binary was executed inside a container. Interactive shells in
+    containers are abnormal for most workloads and are a common first step
+    after a compromise (e.g. kubectl exec / docker exec into a running pod).
+  condition: >
+    spawned_process
+    and container
+    and proc.name in (shell_binaries)
+  output: Shell spawned in container | user=%user.name container=%container.name image=%container.image.repository proc=%proc.name cmdline=%proc.cmdline parent=%proc.pname
+  priority: WARNING
+  tags: [container, shell, mitre_execution, T1059.004]
+
+# ---------------------------------------------------------------------------
+# 2. Write under /etc inside a container
+# ---------------------------------------------------------------------------
+- rule: Write Below Etc In Container
+  desc: >
+    A file under /etc was opened for writing inside a container. Container
+    /etc is typically immutable at runtime; writes there often mean config
+    tampering, user/cron persistence, or dropping credentials.
+  condition: >
+    open_write
+    and container
+    and fd.name startswith /etc/
+  output: File below /etc opened for writing in container | user=%user.name container=%container.name image=%container.image.repository file=%fd.name proc=%proc.name cmdline=%proc.cmdline
+  priority: ERROR
+  tags: [container, filesystem, mitre_persistence, T1098]
+
+# ---------------------------------------------------------------------------
+# 3. Access to the Kubernetes service account token
+# ---------------------------------------------------------------------------
+- rule: Read Kubernetes Service Account Token
+  desc: >
+    A process read the Kubernetes service account token mounted at
+    /var/run/secrets/kubernetes.io/serviceaccount/token. Legitimate for the
+    workload's own client libraries, but reads by a shell or an unexpected
+    process indicate credential theft for API server access.
+  condition: >
+    open_read
+    and container
+    and fd.name endswith /serviceaccount/token
+    and not proc.name in (pause)
+  output: Kubernetes service account token read in container | user=%user.name container=%container.name image=%container.image.repository file=%fd.name proc=%proc.name cmdline=%proc.cmdline
+  priority: WARNING
+  tags: [container, kubernetes, mitre_credential_access, T1528]
+
+# ---------------------------------------------------------------------------
+# 4. Crypto miner indicators
+# ---------------------------------------------------------------------------
+- rule: Crypto Miner Process In Container
+  desc: >
+    A process whose name matches a known crypto-miner, or whose command line
+    references a mining pool / stratum protocol, was executed in a container.
+    Cryptojacking is a frequent outcome of container compromise.
+  condition: >
+    spawned_process
+    and container
+    and (
+      proc.name in (crypto_miner_binaries)
+      or proc.cmdline contains "stratum+tcp"
+      or proc.cmdline contains "--donate-level"
+      or proc.cmdline contains "xmr.pool"
+      or proc.cmdline contains "pool.minexmr"
+    )
+  output: Crypto miner activity in container | user=%user.name container=%container.name image=%container.image.repository proc=%proc.name cmdline=%proc.cmdline
+  priority: CRITICAL
+  tags: [container, cryptomining, mitre_impact, T1496]
+
+# ---------------------------------------------------------------------------
+# 5. Privilege escalation attempt in a pod/container
+# ---------------------------------------------------------------------------
+- rule: Privilege Escalation Tool In Container
+  desc: >
+    A privilege-escalation helper (sudo/su/doas/pkexec) was executed inside a
+    container. Well-built container images rarely need these at runtime; their
+    use is a strong signal of an attacker trying to become root in the pod.
+  condition: >
+    spawned_process
+    and container
+    and proc.name in (privesc_binaries)
+  output: Privilege escalation tool run in container | user=%user.name container=%container.name image=%container.image.repository proc=%proc.name cmdline=%proc.cmdline parent=%proc.pname
+  priority: ERROR
+  tags: [container, privilege_escalation, mitre_privilege_escalation, T1548]
+
+# ---------------------------------------------------------------------------
+# 5b. setuid to root inside a container (complementary syscall-level signal)
+# ---------------------------------------------------------------------------
+- rule: Setuid Root In Container
+  desc: >
+    A process called setuid(0) inside a container, transitioning to root. Paired
+    with the privilege-escalation-tool rule, this catches escalation that does
+    not go through a named helper binary.
+  condition: >
+    evt.type=setuid
+    and container
+    and (evt.arg.uid=0 or evt.arg.uid=root)
+  output: setuid to root in container | user=%user.name container=%container.name image=%container.image.repository proc=%proc.name cmdline=%proc.cmdline target_uid=%evt.arg.uid
+  priority: NOTICE
+  tags: [container, privilege_escalation, mitre_privilege_escalation, T1548]

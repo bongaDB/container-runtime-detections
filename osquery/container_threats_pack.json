@@ -1,0 +1,69 @@
+{
+  "platform": "linux",
+  "version": "1.0.0",
+  "description": "Container/Kubernetes runtime threat detection queries, aligned with the Falco rules in ../falco. Requires process/file auditing enabled (see README): --disable_audit=false, audit_allow_config=true, and file_events paths configured.",
+  "queries": {
+    "shell_in_container": {
+      "query": "SELECT pe.pid, pe.path, pe.cmdline, pe.auid, pe.uid, pe.parent, pe.time FROM process_events pe WHERE pe.path LIKE '%/bash' OR pe.path LIKE '%/sh' OR pe.path LIKE '%/zsh' OR pe.path LIKE '%/dash' OR pe.path LIKE '%/ash' OR pe.path LIKE '%/ksh';",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "Shell binary executed (correlate with container context). MITRE T1059.004. Event-based: requires process auditing.",
+      "value": "Interactive shells inside containers are abnormal and a common post-exploitation step."
+    },
+
+    "write_below_etc": {
+      "query": "SELECT target_path, action, uid, time FROM file_events WHERE category = 'etc_changes' AND action IN ('CREATED','UPDATED','MOVED_TO','ATTRIBUTES_MODIFIED');",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "File created/modified under /etc. MITRE T1098 / persistence. Requires a file_events FIM path named 'etc_changes' covering /etc (see README).",
+      "value": "Container /etc is normally immutable at runtime; writes indicate config tampering or persistence."
+    },
+
+    "service_account_token_access": {
+      "query": "SELECT target_path, action, uid, time FROM file_events WHERE target_path LIKE '%/serviceaccount/token' AND action IN ('UPDATED','CREATED','ACCESSED');",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "Access to the Kubernetes service account token. MITRE T1528. Requires a file_events path covering /var/run/secrets/kubernetes.io.",
+      "value": "Reads of the SA token by unexpected processes indicate credential theft for API server access."
+    },
+
+    "crypto_miner_process": {
+      "query": "SELECT pid, path, cmdline, uid, parent, time FROM process_events WHERE path LIKE '%xmrig' OR path LIKE '%minerd' OR path LIKE '%cpuminer' OR path LIKE '%cgminer' OR path LIKE '%ethminer' OR path LIKE '%nbminer' OR cmdline LIKE '%stratum+tcp%' OR cmdline LIKE '%--donate-level%' OR cmdline LIKE '%pool.minexmr%';",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "Crypto-miner binary or mining-pool command line. MITRE T1496 (Resource Hijacking).",
+      "value": "Cryptojacking is a frequent outcome of container compromise."
+    },
+
+    "privilege_escalation_tool": {
+      "query": "SELECT pid, path, cmdline, uid, euid, parent, time FROM process_events WHERE path LIKE '%/sudo' OR path LIKE '%/su' OR path LIKE '%/doas' OR path LIKE '%/pkexec';",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "Privilege-escalation helper executed. MITRE T1548. Well-built images rarely need these at runtime.",
+      "value": "Use of sudo/su/pkexec inside a container is a strong escalation signal."
+    },
+
+    "running_privileged_containers": {
+      "query": "SELECT id, name, image, privileged FROM docker_containers WHERE privileged = 1;",
+      "interval": 300,
+      "removed": false,
+      "snapshot": true,
+      "description": "Snapshot of running privileged containers. MITRE T1611 (Escape to Host). A privileged container is a container-escape risk.",
+      "value": "Privileged containers can access host devices and are a primary escape vector."
+    },
+
+    "suspicious_outbound_mining_ports": {
+      "query": "SELECT s.pid, s.remote_address, s.remote_port, p.name, p.cmdline FROM socket_events s JOIN processes p ON s.pid = p.pid WHERE s.action = 'connect' AND s.remote_port IN (3333, 4444, 5555, 7777, 14444, 45560);",
+      "interval": 60,
+      "removed": false,
+      "snapshot": false,
+      "description": "Outbound connections to common mining-pool ports. MITRE T1496. Requires socket auditing (socket_events).",
+      "value": "Mining pools commonly listen on these stratum ports; tune to your environment."
+    }
+  }
+}
